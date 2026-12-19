@@ -161,10 +161,25 @@ class ApiClient extends getx.GetxService {
     return await dio.post('/activity/end');
   }
 
-  Future<Response> syncLocation(double lat, double long) async {
+  Future<Response> syncLocation(
+    double lat,
+    double long, {
+    double? accuracy,
+    String? recordedAt,
+  }) async {
     return await dio.post('/sync-location', data: {
       'lat': lat.toString(),
       'long': long.toString(),
+      if (accuracy != null) 'accuracy': accuracy,
+      if (recordedAt != null) 'recorded_at': recordedAt,
+    });
+  }
+
+  Future<Response> syncLocationsBatch(
+    List<Map<String, dynamic>> points,
+  ) async {
+    return await dio.post('/sync-locations-batch', data: {
+      'points': points,
     });
   }
 

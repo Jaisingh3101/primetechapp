@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:property/data/api_client.dart';
+import 'package:property/core/services/location_service.dart';
 import 'package:property/core/utils/time_utils.dart';
 
 class AttendanceController extends GetxController {
@@ -175,6 +176,10 @@ class AttendanceController extends GetxController {
         );
         await fetchTodayState();
         await fetchHistory();
+        final locService = Get.isRegistered<LocationService>()
+            ? Get.find<LocationService>()
+            : Get.put(LocationService(), permanent: true);
+        await locService.ensureAutoTrackingStarted(silent: false);
       } else {
         Get.snackbar(
           'Clock In Failed',
@@ -199,6 +204,9 @@ class AttendanceController extends GetxController {
     if (isActionLoading.value) return;
     isActionLoading.value = true;
     try {
+      if (Get.isRegistered<LocationService>()) {
+        await Get.find<LocationService>().flushOfflineQueue();
+      }
       final position = await _determinePosition();
       final response = await api.clockOut(
         lat: position?.latitude,

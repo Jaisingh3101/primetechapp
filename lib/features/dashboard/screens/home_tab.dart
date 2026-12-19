@@ -17,7 +17,9 @@ class HomeTab extends StatefulWidget {
 
 class _HomeTabState extends State<HomeTab> with SingleTickerProviderStateMixin {
   late AnimationController _annimationController;
-  final locationService = Get.put(LocationService());
+  final locationService = Get.isRegistered<LocationService>()
+      ? Get.find<LocationService>()
+      : Get.put(LocationService(), permanent: true);
   late ProfileController profileController;
   late AttendanceController attendanceController;
 

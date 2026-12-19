@@ -1,25 +1,36 @@
 import 'dart:async';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:get/get.dart';
+import 'package:get_storage/get_storage.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:permission_handler/permission_handler.dart' hide ServiceStatus;
 import 'package:property/core/constants/app_colors.dart';
 import 'package:property/data/api_client.dart';
 
 class LocationService extends GetxService with WidgetsBindingObserver {
+  static const String _offlineQueueKey = 'offline_gps_queue';
+  static const String _batteryOptRequestedKey = 'battery_opt_requested';
+  static const int _maxQueueSize = 2000;
+  static const int _maxBatchSize = 100;
+  static const double _maxAccuracyMeters = 80.0;
+
   final ApiClient api = Get.find<ApiClient>();
   final storage = const FlutterSecureStorage();
+  final GetStorage _box = GetStorage();
 
   final isActive = false.obs;
   final totalKm = 0.0.obs;
   final perKmRate = 3.0.obs;
   final conveyanceAmount = 0.0.obs;
   final lastPosition = Rxn<Position>();
-  Timer? _timer;
+  Timer? _fallbackTimer;
   StreamSubscription<Position>? _positionStreamSub;
   StreamSubscription<ServiceStatus>? _serviceStatusSub;
-  DateTime? _lastApiSyncTime;
+  DateTime? _lastStreamEventTime;
+  bool _isFlushing = false;
 
   // ---- "Location Required" dialog state ----
   bool _gpsDialogVisible = false;
@@ -42,7 +53,8 @@ class LocationService extends GetxService with WidgetsBindingObserver {
       }
     });
 
-    // Auto-start tracking if employee is already logged in
+    // Flush any queued offline points and auto-start tracking if logged in
+    unawaited(flushOfflineQueue());
     ensureAutoTrackingStarted(silent: true);
   }
 
@@ -60,6 +72,7 @@ class LocationService extends GetxService with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       _recheckGps();
+      unawaited(flushOfflineQueue());
     }
   }
 
@@ -68,7 +81,7 @@ class LocationService extends GetxService with WidgetsBindingObserver {
     try {
       String? token = await storage.read(key: 'token');
       if (token == null || token.isEmpty) return;
-      if (isActive.value && _timer != null && _timer!.isActive) return;
+      if (isActive.value && _positionStreamSub != null) return;
 
       await startActivity(silent: silent);
     } catch (e) {
@@ -329,6 +342,11 @@ class LocationService extends GetxService with WidgetsBindingObserver {
       return;
     }
 
+    // Request Android background tracking permissions before starting activity
+    if (defaultTargetPlatform == TargetPlatform.android) {
+      await _ensureAndroidBackgroundPermissions(silent: silent);
+    }
+
     try {
       final response = await api.startActivity();
       if (response.statusCode == 200) {
@@ -379,76 +397,235 @@ class LocationService extends GetxService with WidgetsBindingObserver {
     }
   }
 
+  Future<void> _ensureAndroidBackgroundPermissions({
+    required bool silent,
+  }) async {
+    try {
+      final notifStatus = await Permission.notification.status;
+      if (notifStatus.isDenied) {
+        await Permission.notification.request();
+      }
+    } catch (e) {
+      debugPrint('Notification permission request failed: $e');
+    }
+
+    try {
+      final bgStatus = await Permission.locationAlways.status;
+      if (!bgStatus.isGranted) {
+        await Permission.locationAlways.request();
+      }
+    } catch (e) {
+      debugPrint('Background location permission request failed: $e');
+    }
+
+    if (!silent) {
+      try {
+        final alreadyAsked = _box.read<bool>(_batteryOptRequestedKey) ?? false;
+        if (!alreadyAsked) {
+          final batteryStatus =
+              await Permission.ignoreBatteryOptimizations.status;
+          await _box.write(_batteryOptRequestedKey, true);
+          if (!batteryStatus.isGranted) {
+            await Permission.ignoreBatteryOptimizations.request();
+          }
+        }
+      } catch (e) {
+        debugPrint('Battery optimization prompt failed: $e');
+      }
+    }
+  }
+
+  LocationSettings _buildLocationSettings() {
+    if (defaultTargetPlatform == TargetPlatform.android) {
+      return AndroidSettings(
+        accuracy: LocationAccuracy.bestForNavigation,
+        distanceFilter: 5,
+        intervalDuration: const Duration(seconds: 5),
+        foregroundNotificationConfig: const ForegroundNotificationConfig(
+          notificationTitle: 'Prime Tech Live Tracking',
+          notificationText: 'Recording daily travel KM in background',
+          notificationChannelName: 'Live Location Tracking',
+          notificationIcon: AndroidResource(
+            name: 'launcher_icon',
+            defType: 'mipmap',
+          ),
+          enableWakeLock: true,
+          setOngoing: true,
+        ),
+      );
+    }
+
+    return const LocationSettings(
+      accuracy: LocationAccuracy.bestForNavigation,
+      distanceFilter: 5,
+    );
+  }
+
   void _startSyncTimer() {
     _stopSyncTimer();
-    // Request location once immediately
-    _syncNow();
 
-    // Real-time stream listener (triggers every 5 meters)
+    // Flush any remaining points saved from a previous session
+    unawaited(flushOfflineQueue());
+
+    // Request an initial fix immediately
+    unawaited(_syncNow());
+
+    // Single source of truth: foreground location stream
     try {
-      _positionStreamSub =
-          Geolocator.getPositionStream(
-            locationSettings: const LocationSettings(
-              accuracy: LocationAccuracy.bestForNavigation,
-              distanceFilter: 5,
-            ),
-          ).listen(
-            (Position pos) {
-              if (!isActive.value) return;
-              lastPosition.value = pos;
-              final now = DateTime.now();
-              if (_lastApiSyncTime == null ||
-                  now.difference(_lastApiSyncTime!).inSeconds >= 3) {
-                _lastApiSyncTime = now;
-                _pushCoordinatesToServer(pos.latitude, pos.longitude);
-              }
-            },
-            onError: (e) {
-              debugPrint('Position stream error: $e');
-            },
-          );
+      _positionStreamSub = Geolocator.getPositionStream(
+        locationSettings: _buildLocationSettings(),
+      ).listen(
+        (Position pos) {
+          if (!isActive.value) return;
+          _lastStreamEventTime = DateTime.now();
+          unawaited(_handlePosition(pos));
+        },
+        onError: (e) {
+          debugPrint('Position stream error: $e');
+        },
+      );
     } catch (e) {
       debugPrint('Position stream subscription error: $e');
     }
 
-    // Periodic heartbeat every 5 seconds even if stationary
-    _timer = Timer.periodic(const Duration(seconds: 5), (timer) async {
-      if (isActive.value) {
+    // 30s fallback timer: poll only if no stream event arrived in the last 25s,
+    // otherwise flush any pending offline queue.
+    _fallbackTimer = Timer.periodic(const Duration(seconds: 30), (_) async {
+      if (!isActive.value) return;
+      final lastEvent = _lastStreamEventTime;
+      final isStreamStale = lastEvent == null ||
+          DateTime.now().difference(lastEvent).inSeconds >= 25;
+      if (isStreamStale) {
         await _syncNow();
+      } else {
+        await flushOfflineQueue();
       }
     });
   }
 
   void _stopSyncTimer() {
-    _timer?.cancel();
-    _timer = null;
+    _fallbackTimer?.cancel();
+    _fallbackTimer = null;
     _positionStreamSub?.cancel();
     _positionStreamSub = null;
+    _lastStreamEventTime = null;
   }
 
-  Future<void> _pushCoordinatesToServer(double lat, double lng) async {
+  List<Map<String, dynamic>> _readQueue() {
+    final raw = _box.read<List>(_offlineQueueKey);
+    if (raw == null) return [];
+    return raw
+        .whereType<Map>()
+        .map((e) => Map<String, dynamic>.from(e))
+        .toList();
+  }
+
+  Future<void> _writeQueue(List<Map<String, dynamic>> queue) async {
+    await _box.write(_offlineQueueKey, queue);
+  }
+
+  Future<void> _enqueuePoint(Position pos) async {
+    final point = <String, dynamic>{
+      'lat': pos.latitude,
+      'long': pos.longitude,
+      'accuracy': pos.accuracy,
+      'recorded_at': pos.timestamp.toUtc().toIso8601String(),
+    };
+    final queue = _readQueue();
+    queue.add(point);
+    if (queue.length > _maxQueueSize) {
+      queue.removeRange(0, queue.length - _maxQueueSize);
+    }
+    await _writeQueue(queue);
+  }
+
+  Future<void> _handlePosition(Position pos) async {
+    if (pos.accuracy > _maxAccuracyMeters) {
+      debugPrint('Skipping inaccurate GPS fix: ${pos.accuracy}m');
+      return;
+    }
+    lastPosition.value = pos;
+    await _enqueuePoint(pos);
+    await flushOfflineQueue();
+  }
+
+  void _applySyncResponseData(dynamic rawData) {
+    if (rawData is! Map) return;
+    final d = rawData;
+    if (d['total_km'] != null) {
+      totalKm.value =
+          double.tryParse(d['total_km'].toString()) ?? totalKm.value;
+    }
+    if (d['per_km_rate'] != null) {
+      perKmRate.value =
+          double.tryParse(d['per_km_rate'].toString()) ?? perKmRate.value;
+    }
+    if (d['conveyance_amount'] != null) {
+      conveyanceAmount.value =
+          double.tryParse(d['conveyance_amount'].toString()) ??
+          (totalKm.value * perKmRate.value);
+    } else {
+      conveyanceAmount.value = totalKm.value * perKmRate.value;
+    }
+  }
+
+  String _pointKey(Map<String, dynamic> p) =>
+      '${p['recorded_at']}|${p['lat']}|${p['long']}';
+
+  Future<void> flushOfflineQueue() async {
+    if (_isFlushing) return;
+    _isFlushing = true;
     try {
-      final response = await api.syncLocation(lat, lng);
-      if (response.statusCode == 200 && response.data['is_success'] == true) {
-        final d = response.data['data'] ?? {};
-        if (d['total_km'] != null) {
-          totalKm.value =
-              double.tryParse(d['total_km'].toString()) ?? totalKm.value;
-        }
-        if (d['per_km_rate'] != null) {
-          perKmRate.value =
-              double.tryParse(d['per_km_rate'].toString()) ?? perKmRate.value;
-        }
-        if (d['conveyance_amount'] != null) {
-          conveyanceAmount.value =
-              double.tryParse(d['conveyance_amount'].toString()) ??
-              (totalKm.value * perKmRate.value);
+      final token = await storage.read(key: 'token');
+      if (token == null || token.isEmpty) return;
+
+      while (true) {
+        final snapshot = _readQueue();
+        if (snapshot.isEmpty) break;
+
+        final batchEnd = snapshot.length < _maxBatchSize
+            ? snapshot.length
+            : _maxBatchSize;
+        final batch = snapshot.sublist(0, batchEnd);
+
+        final response = batch.length == 1
+            ? await api.syncLocation(
+                (batch.first['lat'] as num).toDouble(),
+                (batch.first['long'] as num).toDouble(),
+                accuracy: (batch.first['accuracy'] as num?)?.toDouble(),
+                recordedAt: batch.first['recorded_at']?.toString(),
+              )
+            : await api.syncLocationsBatch(batch);
+
+        if (response.statusCode == 200 &&
+            response.data is Map &&
+            response.data['is_success'] == true) {
+          _applySyncResponseData(response.data['data']);
+
+          // Re-read storage so any points added while the request was in
+          // flight are preserved.
+          final latest = _readQueue();
+          int removeCount = 0;
+          while (removeCount < latest.length &&
+              removeCount < batch.length &&
+              _pointKey(latest[removeCount]) == _pointKey(batch[removeCount])) {
+            removeCount++;
+          }
+          if (removeCount > 0) {
+            latest.removeRange(0, removeCount);
+          } else {
+            final syncedKeys = batch.map(_pointKey).toSet();
+            latest.removeWhere((p) => syncedKeys.contains(_pointKey(p)));
+          }
+          await _writeQueue(latest);
         } else {
-          conveyanceAmount.value = totalKm.value * perKmRate.value;
+          break;
         }
       }
     } catch (e) {
-      debugPrint('Coordinate push failed: $e');
+      debugPrint('Offline GPS queue flush failed: $e');
+    } finally {
+      _isFlushing = false;
     }
   }
 
@@ -461,17 +638,17 @@ class LocationService extends GetxService with WidgetsBindingObserver {
       // GPS is ON – make sure no stale dialog is left on screen
       if (_gpsDialogVisible) _closeGpsDialog();
 
-      Position position = await Geolocator.getCurrentPosition(
+      final position = await Geolocator.getCurrentPosition(
         locationSettings: const LocationSettings(
           accuracy: LocationAccuracy.bestForNavigation,
+          timeLimit: Duration(seconds: 12),
         ),
       );
 
-      lastPosition.value = position;
-      _lastApiSyncTime = DateTime.now();
-      await _pushCoordinatesToServer(position.latitude, position.longitude);
+      await _handlePosition(position);
     } catch (e) {
       debugPrint('Location sync failed: $e');
+      await flushOfflineQueue();
     }
   }
 }
